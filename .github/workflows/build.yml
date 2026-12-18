@@ -1,0 +1,522 @@
+name: Build InstallLock APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+
+      - name: Generate Android Project
+        run: |
+          mkdir -p app/src/main/java/com/installlock/app
+          mkdir -p app/src/main/res/xml
+          mkdir -p app/src/main/res/values
+
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "InstallLock"
+          include ':app'
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          android.useAndroidX=true
+          android.enableJetifier=true
+          org.gradle.jvmargs=-Xmx2048m
+          EOF
+
+          cat << 'EOF' > build.gradle
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+          }
+          EOF
+
+          cat << 'EOF' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.installlock.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.installlock.app"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 2
+                  versionName "2.0"
+              }
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies {
+              implementation 'androidx.appcompat:appcompat:1.6.1'
+              implementation 'com.google.android.material:material:1.11.0'
+              implementation 'androidx.biometric:biometric:1.1.0'
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/res/values/strings.xml
+          <resources>
+              <string name="app_name">Install Lock</string>
+              <string name="service_desc">Blocks app installations until verified with Face, Fingerprint or PIN.</string>
+          </resources>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/values/themes.xml
+          <resources>
+              <style name="Theme.InstallLock" parent="Theme.MaterialComponents.DayNight.DarkActionBar">
+                  <item name="colorPrimary">#1565C0</item>
+                  <item name="colorPrimaryVariant">#0D47A1</item>
+                  <item name="colorOnPrimary">#FFFFFF</item>
+              </style>
+              <style name="Theme.InstallLock.Transparent" parent="Theme.AppCompat.DayNight.NoActionBar">
+                  <item name="android:windowIsTranslucent">true</item>
+                  <item name="android:windowBackground">#CC000000</item>
+                  <item name="android:windowNoTitle">true</item>
+              </style>
+          </resources>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/xml/accessibility_service_config.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeViewClicked|typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagReportViewIds|flagIncludeNotImportantViews"
+              android:canRetrieveWindowContent="true"
+              android:description="@string/service_desc"
+              android:notificationTimeout="50"
+              android:packageNames="com.android.vending,com.google.android.packageinstaller,com.android.packageinstaller,com.oplus.appdetail" />
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.InstallLock">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".LockActivity"
+                      android:exported="false"
+                      android:excludeFromRecents="true"
+                      android:launchMode="singleTop"
+                      android:theme="@style/Theme.InstallLock.Transparent" />
+
+                  <service
+                      android:name=".InstallGuardService"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_service_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/installlock/app/UnlockManager.java
+          package com.installlock.app;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+
+          public class UnlockManager {
+              private static final String PREFS = "install_lock_prefs";
+              private static final String KEY_LOCK_WHOLE_STORE = "lock_whole_store";
+              private static long unlockedUntil = 0;
+
+              public static boolean isUnlocked() {
+                  return System.currentTimeMillis() < unlockedUntil;
+              }
+
+              public static void unlockForSeconds(int seconds) {
+                  unlockedUntil = System.currentTimeMillis() + (seconds * 1000L);
+              }
+
+              public static void lockNow() {
+                  unlockedUntil = 0;
+              }
+
+              public static boolean isLockWholeStore(Context ctx) {
+                  SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                  return sp.getBoolean(KEY_LOCK_WHOLE_STORE, false);
+              }
+
+              public static void setLockWholeStore(Context ctx, boolean value) {
+                  SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                  sp.edit().putBoolean(KEY_LOCK_WHOLE_STORE, value).apply();
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/installlock/app/LockActivity.java
+          package com.installlock.app;
+
+          import android.content.Intent;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.widget.Toast;
+          import androidx.annotation.NonNull;
+          import androidx.appcompat.app.AppCompatActivity;
+          import androidx.biometric.BiometricManager;
+          import androidx.biometric.BiometricPrompt;
+          import androidx.core.content.ContextCompat;
+          import java.util.concurrent.Executor;
+
+          public class LockActivity extends AppCompatActivity {
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  showAuthPrompt();
+              }
+
+              private void showAuthPrompt() {
+                  Executor executor = ContextCompat.getMainExecutor(this);
+                  BiometricPrompt prompt = new BiometricPrompt(this, executor,
+                      new BiometricPrompt.AuthenticationCallback() {
+                          @Override
+                          public void onAuthenticationSucceeded(@NonNull BiometricPrompt.AuthenticationResult result) {
+                              UnlockManager.unlockForSeconds(15);
+                              Toast.makeText(LockActivity.this, "Verified! Tap Install now (15s)", Toast.LENGTH_SHORT).show();
+                              finish();
+                          }
+
+                          @Override
+                          public void onAuthenticationError(int errorCode, @NonNull CharSequence errString) {
+                              goHomeAndFinish();
+                          }
+                      });
+
+                  BiometricPrompt.PromptInfo.Builder builder = new BiometricPrompt.PromptInfo.Builder()
+                      .setTitle("Verify to Install")
+                      .setSubtitle("Face / Fingerprint verify karein")
+                      .setConfirmationRequired(false);
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                      builder.setAllowedAuthenticators(
+                          BiometricManager.Authenticators.BIOMETRIC_WEAK |
+                          BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                      );
+                  } else {
+                      builder.setDeviceCredentialAllowed(true);
+                  }
+
+                  try {
+                      prompt.authenticate(builder.build());
+                  } catch (Exception e) {
+                      goHomeAndFinish();
+                  }
+              }
+
+              private void goHomeAndFinish() {
+                  Intent home = new Intent(Intent.ACTION_MAIN);
+                  home.addCategory(Intent.CATEGORY_HOME);
+                  home.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  startActivity(home);
+                  finish();
+              }
+
+              @Override
+              public void onBackPressed() {
+                  goHomeAndFinish();
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/installlock/app/InstallGuardService.java
+          package com.installlock.app;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.Intent;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          import java.util.List;
+
+          public class InstallGuardService extends AccessibilityService {
+              private long lastTriggerTime = 0;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+
+              @Override
+              public void onAccessibilityEvent(AccessibilityEvent event) {
+                  if (event == null || event.getPackageName() == null) return;
+                  if (UnlockManager.isUnlocked()) return;
+
+                  long now = System.currentTimeMillis();
+                  if (now - lastTriggerTime < 1200) return;
+
+                  String pkg = event.getPackageName().toString();
+
+                  // Block APK sideloading immediately
+                  if (pkg.contains("packageinstaller") || pkg.equals("com.oplus.appdetail")) {
+                      lastTriggerTime = now;
+                      performGlobalAction(GLOBAL_ACTION_HOME);
+                      launchLockScreen();
+                      return;
+                  }
+
+                  // Handle Google Play Store
+                  if (pkg.equals("com.android.vending")) {
+                      if (UnlockManager.isLockWholeStore(this)) {
+                          lastTriggerTime = now;
+                          launchLockScreen();
+                          return;
+                      }
+
+                      // 1. Instant detection when user taps "Install"
+                      if (event.getEventType() == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+                          if (isInstallClick(event)) {
+                              lastTriggerTime = now;
+                              // Wait 300ms for Cancel button to appear, click it, then show lock
+                              handler.postDelayed(() -> {
+                                  AccessibilityNodeInfo r = getRootInActiveWindow();
+                                  if (r != null) clickCancelButton(r);
+                                  launchLockScreen();
+                              }, 300);
+                              return;
+                          }
+                      }
+
+                      // 2. Backup check if Cancel button is visible on screen
+                      AccessibilityNodeInfo root = getRootInActiveWindow();
+                      if (root != null && hasCancelButton(root)) {
+                          clickCancelButton(root);
+                          lastTriggerTime = now;
+                          launchLockScreen();
+                      }
+                  }
+              }
+
+              private boolean isInstallClick(AccessibilityEvent event) {
+                  if (event.getText() != null) {
+                      for (CharSequence cs : event.getText()) {
+                          if (cs != null && cs.toString().trim().equalsIgnoreCase("Install")) {
+                              return true;
+                          }
+                      }
+                  }
+                  if (event.getContentDescription() != null) {
+                      if (event.getContentDescription().toString().trim().equalsIgnoreCase("Install")) {
+                          return true;
+                      }
+                  }
+                  AccessibilityNodeInfo src = event.getSource();
+                  if (src != null) {
+                      if (src.getText() != null && src.getText().toString().trim().equalsIgnoreCase("Install")) {
+                          return true;
+                      }
+                      if (src.getContentDescription() != null && src.getContentDescription().toString().trim().equalsIgnoreCase("Install")) {
+                          return true;
+                      }
+                  }
+                  return false;
+              }
+
+              private boolean hasCancelButton(AccessibilityNodeInfo root) {
+                  List<AccessibilityNodeInfo> cancelNodes = root.findAccessibilityNodeInfosByText("Cancel");
+                  if (cancelNodes == null || cancelNodes.isEmpty()) return false;
+                  for (AccessibilityNodeInfo node : cancelNodes) {
+                      if (node.getText() != null && node.getText().toString().trim().equalsIgnoreCase("Cancel")) {
+                          return true;
+                      }
+                  }
+                  return false;
+              }
+
+              private void clickCancelButton(AccessibilityNodeInfo root) {
+                  List<AccessibilityNodeInfo> cancelNodes = root.findAccessibilityNodeInfosByText("Cancel");
+                  if (cancelNodes == null) return;
+                  for (AccessibilityNodeInfo node : cancelNodes) {
+                      if (node.getText() != null && !node.getText().toString().trim().equalsIgnoreCase("Cancel")) {
+                          continue;
+                      }
+                      AccessibilityNodeInfo target = node;
+                      while (target != null && !target.isClickable()) {
+                          target = target.getParent();
+                      }
+                      if (target != null && target.isClickable()) {
+                          target.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                          return;
+                      }
+                  }
+              }
+
+              private void launchLockScreen() {
+                  Intent i = new Intent(this, LockActivity.class);
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                  startActivity(i);
+              }
+
+              @Override
+              public void onInterrupt() {}
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/installlock/app/MainActivity.java
+          package com.installlock.app;
+
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.text.TextUtils;
+          import android.view.Gravity;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.Switch;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import androidx.appcompat.app.AppCompatActivity;
+
+          public class MainActivity extends AppCompatActivity {
+              private TextView statusText;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  LinearLayout layout = new LinearLayout(this);
+                  layout.setOrientation(LinearLayout.VERTICAL);
+                  layout.setPadding(60, 80, 60, 60);
+                  layout.setGravity(Gravity.CENTER_HORIZONTAL);
+
+                  TextView title = new TextView(this);
+                  title.setText("Install Lock v2");
+                  title.setTextSize(26);
+                  title.setPadding(0, 0, 0, 24);
+                  layout.addView(title);
+
+                  statusText = new TextView(this);
+                  statusText.setTextSize(16);
+                  statusText.setPadding(0, 0, 0, 40);
+                  layout.addView(statusText);
+
+                  Button enableBtn = new Button(this);
+                  enableBtn.setText("1. Enable Accessibility Service");
+                  enableBtn.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  layout.addView(enableBtn);
+
+                  Button overlayBtn = new Button(this);
+                  overlayBtn.setText("2. Allow Display Over Other Apps");
+                  overlayBtn.setOnClickListener(v -> {
+                      Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          Uri.parse("package:" + getPackageName()));
+                      startActivity(i);
+                  });
+                  layout.addView(overlayBtn);
+
+                  Switch modeSwitch = new Switch(this);
+                  modeSwitch.setText("Lock Entire Play Store");
+                  modeSwitch.setPadding(0, 50, 0, 50);
+                  modeSwitch.setChecked(UnlockManager.isLockWholeStore(this));
+                  modeSwitch.setOnCheckedChangeListener((btn, checked) -> {
+                      UnlockManager.setLockWholeStore(this, checked);
+                      Toast.makeText(this, checked ? "Full Play Store Lock ON" : "Auto-Cancel Mode ON", Toast.LENGTH_SHORT).show();
+                  });
+                  layout.addView(modeSwitch);
+
+                  Button lockNowBtn = new Button(this);
+                  lockNowBtn.setText("Lock Immediately");
+                  lockNowBtn.setOnClickListener(v -> {
+                      UnlockManager.lockNow();
+                      Toast.makeText(this, "Locked", Toast.LENGTH_SHORT).show();
+                  });
+                  layout.addView(lockNowBtn);
+
+                  Button testBtn = new Button(this);
+                  testBtn.setText("Test Face / Fingerprint Prompt");
+                  testBtn.setOnClickListener(v -> startActivity(new Intent(this, LockActivity.class)));
+                  layout.addView(testBtn);
+
+                  setContentView(layout);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  boolean enabled = isServiceEnabled();
+                  boolean overlay = Settings.canDrawOverlays(this);
+                  if (enabled && overlay) {
+                      statusText.setText("Protection: ACTIVE");
+                      statusText.setTextColor(Color.parseColor("#2E7D32"));
+                  } else if (!enabled) {
+                      statusText.setText("Step 1: Enable Accessibility Service");
+                      statusText.setTextColor(Color.parseColor("#C62828"));
+                  } else {
+                      statusText.setText("Step 2: Allow Display Over Other Apps");
+                      statusText.setTextColor(Color.parseColor("#EF6C00"));
+                  }
+              }
+
+              private boolean isServiceEnabled() {
+                  String service = getPackageName() + "/" + InstallGuardService.class.getCanonicalName();
+                  String enabledServices = Settings.Secure.getString(
+                      getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                  );
+                  if (TextUtils.isEmpty(enabledServices)) return false;
+                  return enabledServices.contains(service) || enabledServices.contains(getPackageName() + "/.InstallGuardService");
+              }
+          }
+          EOF
+
+      - name: Build Debug APK
+        run: gradle assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: InstallLock-APK-v2
+          path: app/build/outputs/apk/debug/app-debug.apk
